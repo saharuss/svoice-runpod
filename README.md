@@ -61,7 +61,7 @@ cp .env.example .env.local   # fill in RUNPOD_API_KEY and RUNPOD_ENDPOINT_ID
 npm run dev
 ```
 
-The workflows in [`.github/workflows`](.github/workflows/) are set up to run the linters and tests, build both versions of the web app, and build the Docker image without publishing it.
+On every push, the workflows in [`.github/workflows`](.github/workflows/) run the linters and tests, build both versions of the web app, and build the Docker image without publishing it. A second workflow publishes the recorded demo.
 
 ## Limits
 
