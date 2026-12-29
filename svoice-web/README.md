@@ -123,6 +123,10 @@ The files in `public/samples` are short test mixtures. Two were made by others a
 | `4people.wav`, `5people.wav` | Seven seconds each of four and of five utterances from [LibriSpeech](https://www.openslr.org/12) test-clean (Panayotov et al.), one per speaker, added at equal level | CC BY 4.0 |
 | `7people.wav` | `samples/mixture1.wav` in [svoice_demo](https://github.com/muhammad-ahmed-ghani/svoice_demo) | CC BY-NC-SA 4.0 for that repository |
 
+## Deploying
+
+The recorded demo is published to GitHub Pages by `.github/workflows/pages.yml`. The live app runs on any host for Next.js; I used Vercel. `vercel.json` switches off Vercel's automatic deploys from GitHub, so deploy with the Vercel CLI, or remove that setting to deploy on every push.
+
 ## Checks
 
 ```bash
