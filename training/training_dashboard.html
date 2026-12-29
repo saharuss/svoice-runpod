@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SVoice Training Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    font-family: 'Inter', sans-serif;
+    background: #0a0a0f;
+    color: #e0e0e0;
+    min-height: 100vh;
+}
+.header {
+    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+    padding: 24px 32px;
+    border-bottom: 1px solid rgba(255,255,255,0.05);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.header h1 {
+    font-size: 22px;
+    font-weight: 600;
+    background: linear-gradient(135deg, #a78bfa, #818cf8, #6366f1);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+.header .meta {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 13px;
+    color: #888;
+}
+.status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-right: 6px;
+}
+.status-dot.running { background: #34d399; box-shadow: 0 0 8px #34d39966; animation: pulse 2s infinite; }
+.status-dot.stopped { background: #f87171; }
+.status-dot.setup { background: #fbbf24; animation: pulse 2s infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 16px;
+    padding: 24px 32px;
+}
+.card {
+    background: linear-gradient(145deg, #13131f, #1a1a2e);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 16px;
+    padding: 20px;
+    transition: transform 0.2s;
+}
+.card:hover { transform: translateY(-2px); }
+.card .label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: #666;
+    margin-bottom: 8px;
+}
+.card .value {
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.1;
+}
+.card .sub {
+    font-size: 12px;
+    color: #555;
+    margin-top: 4px;
+}
+.value.purple { color: #a78bfa; }
+.value.green { color: #34d399; }
+.value.blue { color: #60a5fa; }
+.value.amber { color: #fbbf24; }
+.value.red { color: #f87171; }
+.value.cyan { color: #22d3ee; }
+
+.chart-section {
+    padding: 0 32px 24px;
+}
+.chart-card {
+    background: linear-gradient(145deg, #13131f, #1a1a2e);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 16px;
+    padding: 24px;
+}
+.chart-card h3 {
+    font-size: 14px;
+    font-weight: 600;
+    color: #888;
+    margin-bottom: 16px;
+}
+.chart-container {
+    position: relative;
+    height: 300px;
+}
+
+.progress-section {
+    padding: 0 32px 24px;
+}
+.progress-bar-bg {
+    background: #1a1a2e;
+    border-radius: 12px;
+    height: 24px;
+    overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.06);
+}
+.progress-bar-fill {
+    height: 100%;
+    border-radius: 12px;
+    background: linear-gradient(90deg, #6366f1, #a78bfa, #c084fc);
+    transition: width 1s ease;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: white;
+    min-width: 40px;
+}
+
+.log-section {
+    padding: 0 32px 32px;
+}
+.log-card {
+    background: #0d0d14;
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 16px;
+    padding: 20px;
+    max-height: 300px;
+    overflow-y: auto;
+}
+.log-card h3 {
+    font-size: 14px;
+    font-weight: 600;
+    color: #888;
+    margin-bottom: 12px;
+}
+.log-line {
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 12px;
+    color: #888;
+    line-height: 1.8;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+.log-line.highlight { color: #a78bfa; }
+.log-line.warn { color: #fbbf24; }
+.log-line.err { color: #f87171; }
+
+.gpu-bar {
+    height: 6px;
+    background: #1a1a2e;
+    border-radius: 3px;
+    margin-top: 8px;
+    overflow: hidden;
+}
+.gpu-bar-fill {
+    height: 100%;
+    border-radius: 3px;
+    transition: width 1s ease;
+}
+.gpu-bar-fill.temp { background: linear-gradient(90deg, #34d399, #fbbf24, #f87171); }
+.gpu-bar-fill.util { background: linear-gradient(90deg, #6366f1, #a78bfa); }
+.gpu-bar-fill.mem { background: linear-gradient(90deg, #3b82f6, #60a5fa); }
+</style>
+</head>
+<body>
+
+<div class="header">
+    <h1>SVoice Training Dashboard</h1>
+    <div class="meta">
+        <span id="vm-status"><span class="status-dot"></span>Connecting...</span>
+        <span id="last-update">—</span>
+    </div>
+</div>
+
+<div class="progress-section" style="padding-top: 24px;">
+    <div class="progress-bar-bg">
+        <div class="progress-bar-fill" id="epoch-progress" style="width: 0%">0%</div>
+    </div>
+    <div style="display: flex; justify-content: space-between; margin-top: 8px; font-size: 12px; color: #555;">
+        <span id="epoch-text">Epoch 0</span>
+        <span id="eta-text">ETA: needs two finished epochs</span>
+    </div>
+</div>
+
+<div class="grid">
+    <div class="card">
+        <div class="label">Current Epoch</div>
+        <div class="value purple" id="current-epoch">—</div>
+        <div class="sub" id="epoch-sub">—</div>
+    </div>
+    <div class="card">
+        <div class="label">Train Loss</div>
+        <div class="value green" id="train-loss">—</div>
+        <div class="sub">Lower is better</div>
+    </div>
+    <div class="card">
+        <div class="label">Valid Loss</div>
+        <div class="value blue" id="valid-loss">—</div>
+        <div class="sub" id="best-loss-sub">Best: —</div>
+    </div>
+    <div class="card">
+        <div class="label">Learning Rate</div>
+        <div class="value cyan" id="learning-rate">—</div>
+        <div class="sub">Changed only by the watchdog</div>
+    </div>
+    <div class="card">
+        <div class="label">Cost</div>
+        <div class="value amber" id="cost">—</div>
+        <div class="sub">Since this dashboard was started</div>
+    </div>
+    <div class="card">
+        <div class="label">GPU</div>
+        <div class="value" id="gpu-name" style="font-size: 18px; color: #888;">—</div>
+        <div style="margin-top: 8px;">
+            <div style="display: flex; justify-content: space-between; font-size: 11px; color: #666;">
+                <span>Temp</span><span id="gpu-temp">—°C</span>
+            </div>
+            <div class="gpu-bar"><div class="gpu-bar-fill temp" id="gpu-temp-bar" style="width: 0%"></div></div>
+        </div>
+        <div style="margin-top: 6px;">
+            <div style="display: flex; justify-content: space-between; font-size: 11px; color: #666;">
+                <span>Utilization</span><span id="gpu-util">—%</span>
+            </div>
+            <div class="gpu-bar"><div class="gpu-bar-fill util" id="gpu-util-bar" style="width: 0%"></div></div>
+        </div>
+        <div style="margin-top: 6px;">
+            <div style="display: flex; justify-content: space-between; font-size: 11px; color: #666;">
+                <span>VRAM</span><span id="gpu-mem">— / — MiB</span>
+            </div>
+            <div class="gpu-bar"><div class="gpu-bar-fill mem" id="gpu-mem-bar" style="width: 0%"></div></div>
+        </div>
+    </div>
+</div>
+
+<div class="chart-section">
+    <div class="chart-card">
+        <h3>Loss Over Epochs</h3>
+        <div class="chart-container">
+            <canvas id="lossChart"></canvas>
+        </div>
+    </div>
+</div>
+
+<div class="log-section">
+    <div class="log-card">
+        <h3>Log</h3>
+        <div id="log-output"></div>
+    </div>
+</div>
+
+<script>
+const ctx = document.getElementById('lossChart').getContext('2d');
+const lossChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+        labels: [],
+        datasets: [
+            {
+                label: 'Train Loss',
+                data: [],
+                borderColor: '#34d399',
+                backgroundColor: 'rgba(52,211,153,0.1)',
+                borderWidth: 2,
+                fill: true,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+            },
+            {
+                label: 'Valid Loss',
+                data: [],
+                borderColor: '#60a5fa',
+                backgroundColor: 'rgba(96,165,250,0.1)',
+                borderWidth: 2,
+                fill: true,
+                tension: 0.3,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+            }
+        ]
+    },
+    options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+            x: {
+                title: { display: true, text: 'Epoch', color: '#555' },
+                ticks: { color: '#555', maxTicksLimit: 20 },
+                grid: { color: 'rgba(255,255,255,0.03)' },
+            },
+            y: {
+                title: { display: true, text: 'Loss', color: '#555' },
+                ticks: { color: '#555' },
+                grid: { color: 'rgba(255,255,255,0.03)' },
+            }
+        },
+        plugins: {
+            legend: { labels: { color: '#888', usePointStyle: true } },
+        }
+    }
+});
+
+async function fetchState() {
+    try {
+        const res = await fetch('/api/state');
+        const data = await res.json();
+        updateUI(data);
+    } catch (e) {
+        console.error('Fetch error:', e);
+    }
+}
+
+function updateUI(d) {
+    // Status
+    const statusEl = document.getElementById('vm-status');
+    const training = d.status.startsWith('training') || d.status === 'complete';
+    const dotClass = d.vm_status !== 'RUNNING' || d.status === 'stopped' ? 'stopped' : training ? 'running' : 'setup';
+    statusEl.innerHTML = `<span class="status-dot ${dotClass}"></span>${escapeHtml(`${d.vm_status}: ${d.status}`)}`;
+    document.getElementById('last-update').textContent = d.error || `Updated: ${d.last_update}`;
+
+    // Progress
+    const pct = d.total_epochs ? Math.round((d.current_epoch / d.total_epochs) * 100) : 0;
+    document.getElementById('epoch-progress').style.width = `${Math.max(pct, 2)}%`;
+    document.getElementById('epoch-progress').textContent = `${pct}%`;
+    document.getElementById('epoch-text').textContent = `Epoch ${d.current_epoch} / ${d.total_epochs || '—'}`;
+    document.getElementById('eta-text').textContent = d.eta ? `ETA: ${d.eta}` : 'ETA: needs two finished epochs';
+    document.getElementById('epoch-sub').textContent = d.total_epochs ? `of ${d.total_epochs}` : '—';
+
+    // Cards
+    document.getElementById('current-epoch').textContent = d.current_epoch || '—';
+    document.getElementById('train-loss').textContent = d.train_loss ? d.train_loss.toFixed(4) : '—';
+    document.getElementById('valid-loss').textContent = d.valid_loss ? d.valid_loss.toFixed(4) : '—';
+    document.getElementById('best-loss-sub').textContent = `Best: ${d.best_loss !== null ? d.best_loss.toFixed(4) : '—'}`;
+    document.getElementById('learning-rate').textContent = d.lr ? d.lr.toExponential(2) : '—';
+    document.getElementById('cost').textContent = d.cost !== null ? `$${d.cost.toFixed(2)}` : '—';
+
+    // GPU
+    document.getElementById('gpu-name').textContent = d.gpu_name || '—';
+    document.getElementById('gpu-temp').textContent = `${d.gpu_temp}°C`;
+    document.getElementById('gpu-temp-bar').style.width = `${d.gpu_temp}%`;
+    document.getElementById('gpu-util').textContent = `${d.gpu_util}%`;
+    document.getElementById('gpu-util-bar').style.width = `${d.gpu_util}%`;
+    document.getElementById('gpu-mem').textContent = `${d.gpu_mem_used} / ${d.gpu_mem_total} MiB`;
+    const memPct = d.gpu_mem_total > 0 ? (d.gpu_mem_used / d.gpu_mem_total * 100) : 0;
+    document.getElementById('gpu-mem-bar').style.width = `${memPct}%`;
+
+    // Chart
+    if (d.history && d.history.length > 0) {
+        lossChart.data.labels = d.history.map((_, i) => i + 1);
+        lossChart.data.datasets[0].data = d.history.map(h => h.train);
+        lossChart.data.datasets[1].data = d.history.map(h => h.valid);
+        lossChart.update('none');
+    }
+
+    // Log
+    const logEl = document.getElementById('log-output');
+    logEl.innerHTML = d.log_tail.map(l => {
+        let cls = 'log-line';
+        if (l.includes('epoch') || l.includes('Epoch') || l.includes('loss')) cls += ' highlight';
+        else if (l.includes('WARNING') || l.includes('warn')) cls += ' warn';
+        else if (l.includes('ERROR') || l.includes('error')) cls += ' err';
+        return `<div class="${cls}">${escapeHtml(l)}</div>`;
+    }).join('');
+    logEl.scrollTop = logEl.scrollHeight;
+}
+
+function escapeHtml(s) {
+    const el = document.createElement('span');
+    el.textContent = s;
+    return el.innerHTML;
+}
+
+// Ask this page's own server every 10 seconds
+fetchState();
+setInterval(fetchState, 10000);
+</script>
+</body>
+</html>
