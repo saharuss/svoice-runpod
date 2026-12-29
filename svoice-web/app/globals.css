@@ -35,6 +35,13 @@
     @apply hover:bg-white/10 transition-colors duration-300;
   }
 
+  /* Cards of the training dashboard */
+  .glass-card {
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.01));
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    backdrop-filter: blur(12px);
+  }
+
   .snap-container {
     scroll-snap-type: y mandatory;
     overflow-y: auto;

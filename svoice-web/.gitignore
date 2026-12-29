@@ -10,6 +10,9 @@
 !.yarn/releases
 !.yarn/versions
 
+# source code; the Python rules in ../.gitignore would skip a folder named lib
+!/lib/
+
 # testing
 /coverage
 
@@ -32,6 +35,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # vercel
 .vercel

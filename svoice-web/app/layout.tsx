@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "svoice | Speaker Separation",
-  description: "Separate voices from mixed audio using AI",
+  description: "Separates the voices in a recording where several people speak at once",
 };
 
 export default function RootLayout({
