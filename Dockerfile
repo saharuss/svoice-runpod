@@ -1,13 +1,46 @@
 # ============================================================
 # svoice – RunPod Serverless Docker Image
 # CUDA 11.8 · Python 3.10 · PyTorch 2.0
+#
+# The image holds the code and the three small pretrained models that score and
+# match voices. It does not hold a svoice checkpoint: without one the worker
+# starts, and every job answers "Model not loaded: no checkpoint at ...".
+#
+# Environment variables, set when the container runs:
+#
+#   MODEL_PATH           Where the svoice checkpoint is.
+#                        Default: /app/model/checkpoint.th
+#                        Mount a folder with the file there, or point this at a
+#                        volume, on RunPod for example
+#                        /runpod-volume/checkpoint.th. A checkpoint written
+#                        by train.py is read with a restricted loader that runs
+#                        no code from the file.
+#
+#   ALLOW_UNSAFE_CHECKPOINT
+#                        Optional. Set to 1 to load other checkpoint layouts (a
+#                        pickled module, for example) with ordinary unpickling,
+#                        which runs code from the file. Only for a file you made
+#                        yourself.
+#
+#   ELEVENLABS_API_KEY   Optional, no default. With a key, the main voices are
+#                        sent to ElevenLabs for voice isolation and
+#                        transcription. Without one, both steps are skipped.
+#
+#   RUNPOD_DEBUG_LEVEL   Default here: INFO. The RunPod SDK's own default is
+#                        DEBUG, which writes every result to the log, including
+#                        transcribed text and audio.
+#
+#   docker build -t svoice-runpod .
+#   docker run --rm --gpus all -v "$PWD/model:/app/model" svoice-runpod \
+#     python handler.py --test_input '{"input": {"audio_url": "https://..."}}'
 # ============================================================
 FROM nvidia/cuda:11.8.0-cudnn8-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    MODEL_PATH=/app/model/checkpoint.th
+    MODEL_PATH=/app/model/checkpoint.th \
+    RUNPOD_DEBUG_LEVEL=INFO
 
 # ── System packages ──────────────────────────────────────────
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -40,25 +73,24 @@ RUN pip install --no-cache-dir \
     speechbrain==1.0.0 \
     "huggingface_hub<0.24"
 
-# ── Whisper for AI-powered voice scoring ────────────────────
+# ── Whisper (its setup.py needs pkg_resources, which newer setuptools no longer has) ──
 RUN pip install --no-cache-dir "setuptools<71" && \
     pip install --no-cache-dir --no-build-isolation openai-whisper==20231117
 
-# ── Pre-download Whisper tiny model (avoids network on cold start) ──
-RUN python -c "import whisper; whisper.load_model('tiny')"
-
-# ── Pre-download ECAPA-TDNN model (avoids cold-start download) ──
-RUN mkdir -p /app/models/ecapa && \
-    python -c "from speechbrain.inference.speaker import EncoderClassifier; EncoderClassifier.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir='/app/models/ecapa')"
-
-# ── Copy application code ───────────────────────────────────
+# ── Pretrained models: Silero VAD, Whisper tiny, ECAPA-TDNN ──
+# Versions are pinned in pretrained.py. It is copied on its own so that other
+# code changes do not download the models again.
 WORKDIR /app
-COPY svoice/ /app/svoice/
-COPY handler.py /app/handler.py
-COPY test_input.json /app/test_input.json
+COPY svoice_service/pretrained.py /app/svoice_service/pretrained.py
+RUN python -m svoice_service.pretrained
 
-# ── Bake in the model checkpoint ─────────────────────────────
-COPY model/checkpoint.th /app/model/checkpoint.th
+# The models are on disk now: do not ask Hugging Face about them on a cold start.
+ENV HF_HUB_OFFLINE=1
+
+# ── Application code ─────────────────────────────────────────
+COPY svoice/ /app/svoice/
+COPY svoice_service/ /app/svoice_service/
+COPY handler.py /app/handler.py
 
 # ── Entrypoint ───────────────────────────────────────────────
 CMD ["python", "/app/handler.py"]

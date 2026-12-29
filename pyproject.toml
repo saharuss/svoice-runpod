@@ -1,0 +1,29 @@
+# Tool settings only. This repository is not an installable package: the worker
+# is built by the Dockerfile.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "training"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+# Only my own files. svoice/, train.py and scripts/make_dataset.py are Meta's and stay as they
+# were published.
+include = [
+    "handler.py",
+    "scripts/make_recorded_demo.py",
+    "svoice_service/**/*.py",
+    "tests/**/*.py",
+    "training/**/*.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S602", "S605"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "svoice", "svoice_service",
+    "metrics_server", "run_config", "train_process", "training_dashboard",
+    "training_watchdog", "watchdog_rules",
+]

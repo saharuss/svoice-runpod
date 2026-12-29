@@ -135,6 +135,13 @@ model/
 outputs/
 egs
 *.sh
+!training/*.sh
+
+# Local job for the worker, see docs/deploy-runpod.md
+test_input.json
+
+# Ruff
+.ruff_cache/
 
 # Web app secrets
 .env.local

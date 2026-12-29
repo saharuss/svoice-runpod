@@ -1,686 +1,418 @@
 """
-RunPod Serverless Handler for svoice – Speaker Voice Separation
-================================================================
-Accepts a mixed-speaker audio file and returns separated speaker tracks.
+RunPod serverless worker: separates a recording of several speakers into one track per speaker.
 
-Pipeline:
-  1. svoice model separates mixture into N source estimates
-  2. Whisper + Silero VAD scores each track for voice confidence
-  3. Main voices (confidence >= threshold) are enhanced via ElevenLabs Voice Isolation
-  4. Main voices are transcribed via ElevenLabs Speech-to-Text (Scribe v2)
-  5. All tracks returned with confidence scores, audio, and transcriptions
+Steps:
+  1. The svoice model (SWave) splits the mixture into a fixed number of tracks.
+  2. Each track is normalised to the same loudness.
+  3. Silero VAD and Whisper tiny score each track; from 0.3 up it is a main voice.
+  4. Optional, with ELEVENLABS_API_KEY: main voices are sent to ElevenLabs for
+     voice isolation and transcription (English).
+  5. Optional, with "identities": ECAPA-TDNN embeddings match tracks to known voices.
 
-Input (JSON):
+Input:
     {
         "input": {
-            "audio_base64": "<base64-encoded WAV bytes>",   # OR
-            "audio_url":    "https://example.com/mix.wav",  # one of the two
-            "sample_rate":  16000                            # optional, default 16000
+            "audio_base64": "<base64 of an audio file>",     # this one, or audio_url
+            "audio_url": "https://example.com/mix.wav",
+            "sample_rate": 16000,                            # optional, see below
+            "identities": [                                  # optional
+                {"name": "Ada", "audio_base64": "<base64 of a recording of Ada>"}
+            ]
         }
     }
 
-Output (JSON):
+  Audio can be WAV, FLAC, OGG, MP3, M4A or AAC. It is mixed down to mono and
+  resampled to sample_rate, which is also the rate of the returned tracks. Use
+  the rate the checkpoint was trained at (16000 for the one I ran).
+
+Output:
     {
-        "separated_tracks": [
+        "separated_tracks": [                 # most confident track first
             {
-                "speaker": 1,
-                "confidence": 0.92,
-                "is_main": true,
-                "audio_base64": "<base64-encoded WAV>",
-                "transcription": "Hello, how are you?"
-            },
-            ...
+                "speaker": 1,                 # position in this list, from 1
+                "confidence": 0.92,           # 0 to 1, a hand-weighted score, not a probability
+                "is_main": true,              # confidence >= 0.3; needs no ElevenLabs key
+                "enhanced": true,             # ElevenLabs voice isolation was applied
+                "audio_base64": "<base64 of a 16-bit WAV>",
+                "transcription": {            # empty text and list if not transcribed
+                    "text": "Hello, how are you?",
+                    "words": [{"text": "Hello,", "start": 0.12, "end": 0.44}]
+                }
+            }
         ],
-        "num_speakers": 7,
-        "main_voices": 2
+        "num_speakers": 7,                    # tracks the model produces, not people it found
+        "main_voices": 2,
+        "elevenlabs_enabled": true,           # false: no key, step 4 was skipped
+        "warnings": [],                       # optional steps that failed, one line each
+        "identity_matches": {                 # only when a track matched an identity
+            "0": {"name": "Ada", "similarity": 0.61}    # key: index in separated_tracks, from 0
+        }
     }
+
+  A job that cannot run returns {"error": "<reason>"} instead.
 """
 
-import base64
-import io
 import logging
 import os
 import sys
-import tempfile
 
 import numpy as np
 import requests
 import runpod
-import soundfile as sf
 import torch
 import whisper
 
-# ── Ensure svoice package is importable ──────────────────────
-sys.path.insert(0, "/app")
-
 from svoice.utils import deserialize_model
+from svoice_service import elevenlabs, pretrained, safe_checkpoint
+from svoice_service.audio import decode_audio, decode_audio_bytes, encode_audio, resample
+from svoice_service.postprocess import (
+    combine_confidence,
+    l2_normalize,
+    match_identities,
+    normalize_audio,
+    rank_tracks,
+    rejected_by_vad,
+    rms,
+)
 
 logger = logging.getLogger("svoice-handler")
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
+MODEL_PATH = os.environ.get("MODEL_PATH", "/app/model/checkpoint.th")
+ALLOW_UNSAFE_CHECKPOINT = os.environ.get("ALLOW_UNSAFE_CHECKPOINT", "") == "1"
+ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+DEFAULT_SAMPLE_RATE = 16000
+# Silero VAD, Whisper and ECAPA-TDNN all expect 16 kHz.
+SCORING_SAMPLE_RATE = 16000
+VAD_WINDOW = 512            # samples per call, fixed by Silero VAD at 16 kHz
+VAD_SPEECH_PROBABILITY = 0.5
+
+# What a failed or missing scorer contributes while the other one works: a middle
+# value, plus a warning. Without any scorer a track gets 0, see score_voice_confidence.
+NEUTRAL_VAD_RATIO = 0.5
+NEUTRAL_WHISPER = (-1.0, 0.5)   # average log-probability, no-speech probability
+
+
 # ─────────────────────────────────────────────────────────────
 #  MODEL LOADING  (runs once on cold start)
 # ─────────────────────────────────────────────────────────────
-MODEL_PATH = os.environ.get("MODEL_PATH", "/app/model/checkpoint.th")
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# ElevenLabs API
-ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
-ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
-
 model = None
+model_error = "the model has not been loaded"
+whisper_model = None
+vad_model = None
+ecapa_model = None
+
+
+def read_checkpoint(path: str):
+    """
+    Build the separation model from a checkpoint file.
+
+    A checkpoint written by train.py is read with the restricted loader in
+    svoice_service/safe_checkpoint.py, which runs no code from the file. That is
+    the default, because checkpoints for this model are passed around as pickles.
+
+    Three simpler layouts (args plus best_state, a bare serialized model, a
+    pickled module) need ordinary unpickling, which does run code from the file.
+    They load only with ALLOW_UNSAFE_CHECKPOINT=1: set it for a file you made
+    yourself, never for a download.
+    """
+    if not ALLOW_UNSAFE_CHECKPOINT:
+        return safe_checkpoint.load_model(path)
+
+    pkg = torch.load(path, map_location=DEVICE, weights_only=False)
+
+    if "model" in pkg and isinstance(pkg["model"], dict) and "class" in pkg["model"]:
+        net = deserialize_model(pkg["model"])
+        if pkg.get("best_state") is not None:
+            net.load_state_dict(pkg["best_state"])
+            logger.info("Loaded best_state from checkpoint")
+        return net
+
+    if "best_state" in pkg and "args" in pkg:
+        from svoice.models.swave import SWave
+        args = pkg["args"]
+        net = SWave(**{**args.swave, "sr": args.sample_rate, "segment": args.segment})
+        net.load_state_dict(pkg["best_state"])
+        logger.info("Rebuilt model from args and best_state")
+        return net
+
+    if "model" in pkg and not isinstance(pkg["model"], dict):
+        return pkg["model"]
+    return deserialize_model(pkg.get("model", pkg))
 
 
 def load_model():
-    """Load the svoice checkpoint and move to GPU."""
-    global model
+    """Load the svoice checkpoint. On failure the worker starts anyway and every job says why."""
+    global model, model_error
     if not os.path.isfile(MODEL_PATH):
-        logger.warning(
-            "Model checkpoint not found at %s – handler will fail on requests. "
-            "Set MODEL_PATH env var or mount a volume.", MODEL_PATH
+        model_error = (
+            f"no checkpoint at {MODEL_PATH}. The image does not include one: "
+            "mount or copy a svoice checkpoint there, or set MODEL_PATH"
         )
+        logger.error("Model not loaded: %s", model_error)
         return
-    logger.info("Loading model from %s ...", MODEL_PATH)
-    pkg = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=False)
-
-    if "model" in pkg and isinstance(pkg["model"], dict) and "class" in pkg["model"]:
-        model = deserialize_model(pkg["model"])
-        if "best_state" in pkg and pkg["best_state"] is not None:
-            model.load_state_dict(pkg["best_state"])
-            logger.info("Loaded best_state from checkpoint")
-    elif "best_state" in pkg and "args" in pkg:
-        from svoice.models.swave import SWave
-        args = pkg["args"]
-        swave_args = dict(args.swave)
-        swave_args["sr"] = args.sample_rate
-        swave_args["segment"] = args.segment
-        model = SWave(**swave_args)
-        model.load_state_dict(pkg["best_state"])
-        logger.info("Reconstructed model from args + best_state")
-    elif "model" in pkg:
-        m = pkg["model"]
-        if isinstance(m, dict):
-            model = deserialize_model(m)
-        else:
-            model = m
-    else:
-        model = deserialize_model(pkg)
-
-    model.eval()
-    model.to(DEVICE)
+    try:
+        logger.info("Loading model from %s", MODEL_PATH)
+        net = read_checkpoint(MODEL_PATH)
+        net.eval()
+        net.to(DEVICE)
+    except Exception as e:
+        model_error = f"the checkpoint at {MODEL_PATH} could not be read ({type(e).__name__}: {e})"
+        logger.exception("Model not loaded")
+        return
+    model, model_error = net, None
     logger.info("Model loaded on %s (%s parameters)",
                 DEVICE, f"{sum(p.numel() for p in model.parameters()):,}")
 
 
-# ── Load Whisper tiny model for voice quality scoring ────────
-whisper_model = None
-
-def load_whisper():
-    """Load Whisper tiny model for transcription-based scoring."""
-    global whisper_model
+def load_optional(name: str, loader, *args):
+    """Load a model that jobs can do without. Returns None on failure."""
     try:
-        whisper_model = whisper.load_model("tiny", device=DEVICE)
-        logger.info("Whisper 'tiny' model loaded on %s", DEVICE)
-    except Exception as e:
-        logger.warning("Failed to load Whisper model: %s", e)
-
-
-# ── Load Silero VAD for speech activity detection ────────────
-vad_model = None
-vad_utils = None
-
-def load_vad():
-    """Load Silero VAD model for speech activity detection."""
-    global vad_model, vad_utils
-    try:
-        _model, utils = torch.hub.load(
-            repo_or_dir='snakers4/silero-vad',
-            model='silero_vad',
-            force_reload=False,
-            onnx=False,
-        )
-        vad_model = _model
-        vad_utils = utils
-        logger.info("Silero VAD loaded")
-    except Exception as e:
-        logger.warning("Failed to load Silero VAD: %s", e)
-
-
-# ── Load SpeechBrain ECAPA-TDNN for speaker verification ─────
-ecapa_model = None
-
-def load_ecapa():
-    """Load SpeechBrain ECAPA-TDNN pretrained model for speaker embeddings."""
-    global ecapa_model
-    try:
-        from speechbrain.inference.speaker import EncoderClassifier
-        ecapa_model = EncoderClassifier.from_hparams(
-            source="speechbrain/spkrec-ecapa-voxceleb",
-            savedir="/app/models/ecapa",
-            run_opts={"device": "cuda" if torch.cuda.is_available() else "cpu"},
-        )
-        logger.info("SpeechBrain ECAPA-TDNN loaded")
-    except Exception as e:
-        logger.warning("Failed to load ECAPA-TDNN: %s", e)
-
-
-# Attempt to load all models at import time (cold start)
-load_model()
-load_whisper()
-load_vad()
-load_ecapa()
-
-
-# ─────────────────────────────────────────────────────────────
-#  AUDIO HELPERS
-# ─────────────────────────────────────────────────────────────
-def decode_audio(audio_base64: str, target_sr: int):
-    """Decode base64 audio into a numpy array at the target sample rate.
-    Supports WAV, FLAC, OGG via soundfile, and M4A/AAC/MP3 via pydub+ffmpeg fallback."""
-    audio_bytes = base64.b64decode(audio_base64)
-    buf = io.BytesIO(audio_bytes)
-
-    try:
-        data, sr = sf.read(buf, dtype="float32")
+        loaded = loader(*args)
+        logger.info("%s loaded", name)
+        return loaded
     except Exception:
-        # Fallback for formats soundfile can't handle (m4a, aac, some mp3)
-        from pydub import AudioSegment
-        buf.seek(0)
-        seg = AudioSegment.from_file(buf)
-        sr = seg.frame_rate
-        samples = np.array(seg.get_array_of_samples(), dtype=np.float32)
-        if seg.channels > 1:
-            samples = samples.reshape((-1, seg.channels)).mean(axis=1)
-        data = samples / (2 ** (seg.sample_width * 8 - 1))  # normalize to [-1, 1]
-
-    # Convert to mono if stereo
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-    # Resample if needed
-    if sr != target_sr:
-        import librosa
-        data = librosa.resample(data, orig_sr=sr, target_sr=target_sr)
-    return data
+        logger.exception("%s could not be loaded", name)
+        return None
 
 
-def download_audio(url: str, target_sr: int):
-    """Download audio from a URL and return as numpy array."""
+def load_all():
+    global whisper_model, vad_model, ecapa_model
+    load_model()
+    whisper_model = load_optional("Whisper tiny", pretrained.load_whisper, DEVICE.type)
+    vad_model = load_optional("Silero VAD", pretrained.load_vad)
+    ecapa_model = load_optional("ECAPA-TDNN", pretrained.load_ecapa, DEVICE.type)
+
+
+# ─────────────────────────────────────────────────────────────
+#  INFERENCE
+# ─────────────────────────────────────────────────────────────
+def download_audio(url: str, target_sr: int) -> np.ndarray:
     resp = requests.get(url, timeout=120)
     resp.raise_for_status()
-    buf = io.BytesIO(resp.content)
-    data, sr = sf.read(buf, dtype="float32")
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-    if sr != target_sr:
-        import librosa
-        data = librosa.resample(data, orig_sr=sr, target_sr=target_sr)
-    return data
+    return decode_audio_bytes(resp.content, target_sr)
 
 
-def encode_audio(audio_np: np.ndarray, sr: int) -> str:
-    """Encode a numpy audio array to base64 WAV string (PCM_16 for browser compatibility)."""
-    buf = io.BytesIO()
-    # Clip to [-1, 1] before PCM_16 encoding to avoid clipping distortion
-    audio_clipped = np.clip(audio_np, -1.0, 1.0)
-    sf.write(buf, audio_clipped, sr, format="WAV", subtype="PCM_16")
-    buf.seek(0)
-    return base64.b64encode(buf.read()).decode("utf-8")
-
-
-def audio_to_wav_bytes(audio_np: np.ndarray, sr: int) -> bytes:
-    """Convert numpy audio to WAV bytes for API uploads."""
-    buf = io.BytesIO()
-    sf.write(buf, audio_np, sr, format="WAV", subtype="PCM_16")
-    buf.seek(0)
-    return buf.read()
-
-
-# ─────────────────────────────────────────────────────────────
-#  SPEAKER EMBEDDING (ECAPA-TDNN)
-# ─────────────────────────────────────────────────────────────
-def extract_speaker_embedding(audio_np: np.ndarray, sr: int):
-    """
-    Extract a 192-dim speaker embedding using ECAPA-TDNN.
-    Returns a normalised numpy vector, or None on failure.
-    """
-    if ecapa_model is None:
-        logger.warning("ECAPA model not loaded, can't extract embedding")
-        return None
-    try:
-        # ECAPA expects mono float32 tensor at 16 kHz
-        if sr != 16000:
-            import librosa
-            audio_np = librosa.resample(audio_np, orig_sr=sr, target_sr=16000)
-        waveform = torch.tensor(audio_np, dtype=torch.float32).unsqueeze(0)
-        embedding = ecapa_model.encode_batch(waveform)  # [1, 1, 192]
-        emb = embedding.squeeze().cpu().numpy()
-        # L2 normalise
-        norm = np.linalg.norm(emb)
-        if norm > 0:
-            emb = emb / norm
-        return emb
-    except Exception as e:
-        logger.warning("Embedding extraction failed: %s", e)
-        return None
-
-
-def match_speaker(target_emb: np.ndarray, track_embeddings: list):
-    """
-    Find the best-matching track by cosine similarity.
-    Returns (best_index, best_similarity, all_similarities).
-    """
-    similarities = []
-    for emb in track_embeddings:
-        if emb is not None and target_emb is not None:
-            sim = float(np.dot(target_emb, emb))  # both L2-normalised
-        else:
-            sim = 0.0
-        similarities.append(sim)
-    best_idx = int(np.argmax(similarities))
-    return best_idx, similarities[best_idx], similarities
-
-
-# ─────────────────────────────────────────────────────────────
-#  SIMPLE INFERENCE (direct model forward pass)
-# ─────────────────────────────────────────────────────────────
-MAIN_VOICE_THRESHOLD = 0.3  # Minimum confidence to be considered a main voice
-SILENCE_THRESHOLD = 1e-6    # Below this RMS, consider the track silent
-TARGET_LUFS_DB = -20.0      # Target loudness (dBFS)
-PEAK_LIMIT_DB = -1.0        # Hard peak ceiling
-
-
-def run_inference(model_fn, audio: np.ndarray) -> np.ndarray:
-    """
-    Run svoice model on the full audio signal.
-
-    Args:
-        model_fn: the loaded svoice model
-        audio: [T] mono audio numpy array
-    Returns:
-        [C, T] separated source estimates
-    """
+def run_inference(net, audio: np.ndarray) -> np.ndarray:
+    """Separate [T] mono samples into [C, T] tracks, in one pass over the whole signal."""
     mixture = torch.tensor(audio, dtype=torch.float32).unsqueeze(0).to(DEVICE)
     with torch.no_grad():
-        result = model_fn(mixture)[-1]  # [1, C, T]
-    return result[0].cpu().numpy()  # [C, T]
-
-
-def normalize_audio(audio: np.ndarray) -> np.ndarray:
-    """Simple loudness normalization with peak limiting."""
-    rms = np.sqrt(np.mean(audio ** 2))
-    if rms < SILENCE_THRESHOLD:
-        return audio
-
-    current_db = 20 * np.log10(rms + 1e-10)
-    gain_db = TARGET_LUFS_DB - current_db
-    gain_linear = 10 ** (gain_db / 20.0)
-    audio = audio * gain_linear
-
-    peak = np.max(np.abs(audio))
-    peak_ceiling = 10 ** (PEAK_LIMIT_DB / 20.0)
-    if peak > peak_ceiling:
-        audio = audio * (peak_ceiling / peak)
-
-    return audio
+        # One estimate, from the last block. In training mode there is one per block.
+        result = net(mixture)[-1]  # [1, C, T]
+    return result[0].cpu().numpy()
 
 
 # ─────────────────────────────────────────────────────────────
-#  VOICE CONFIDENCE SCORING (AI-powered: Whisper + Silero VAD)
+#  VOICE CONFIDENCE  (Silero VAD + Whisper)
 # ─────────────────────────────────────────────────────────────
-
-def _vad_speech_ratio(audio: np.ndarray, sr: int) -> float:
-    """
-    Use Silero VAD to compute the fraction of audio that contains speech.
-    Returns 0.0 (no speech) to 1.0 (all speech). Fast (~5ms).
-    """
-    if vad_model is None:
-        return 0.5
-
-    try:
-        if sr != 16000:
-            import librosa
-            audio_16k = librosa.resample(audio, orig_sr=sr, target_sr=16000)
-        else:
-            audio_16k = audio
-
-        tensor = torch.tensor(audio_16k, dtype=torch.float32)
-        window_size = 512
-        speech_probs = []
-        for i in range(0, len(tensor) - window_size, window_size):
-            chunk = tensor[i:i + window_size]
-            prob = vad_model(chunk, 16000).item()
-            speech_probs.append(prob)
-
-        if not speech_probs:
-            return 0.0
-
-        return sum(1 for p in speech_probs if p > 0.5) / len(speech_probs)
-
-    except Exception as e:
-        logger.warning("VAD scoring failed: %s", e)
-        return 0.5
-
-
-def _whisper_score(audio: np.ndarray, sr: int) -> dict:
-    """
-    Use Whisper tiny to attempt transcription and extract quality metrics.
-    Returns avg_logprob, no_speech_prob, word_count, text.
-    """
-    if whisper_model is None:
-        return {'avg_logprob': -1.0, 'no_speech_prob': 0.5, 'word_count': 0, 'text': ''}
-
-    try:
-        if sr != 16000:
-            import librosa
-            audio_16k = librosa.resample(audio, orig_sr=sr, target_sr=16000)
-        else:
-            audio_16k = audio
-
-        result = whisper.transcribe(
-            whisper_model,
-            audio_16k,
-            language='en',
-            fp16=(DEVICE.type == 'cuda'),
-            verbose=False,
-        )
-
-        segments = result.get('segments', [])
-        if not segments:
-            return {'avg_logprob': -2.0, 'no_speech_prob': 1.0, 'word_count': 0, 'text': ''}
-
-        avg_logprob = sum(s.get('avg_logprob', -1.0) for s in segments) / len(segments)
-        no_speech_prob = sum(s.get('no_speech_prob', 0.5) for s in segments) / len(segments)
-        text = result.get('text', '').strip()
-        word_count = len(text.split()) if text else 0
-
-        return {
-            'avg_logprob': avg_logprob,
-            'no_speech_prob': no_speech_prob,
-            'word_count': word_count,
-            'text': text,
-        }
-
-    except Exception as e:
-        logger.warning("Whisper scoring failed: %s", e)
-        return {'avg_logprob': -1.0, 'no_speech_prob': 0.5, 'word_count': 0, 'text': ''}
-
-
-def score_voice_confidence(audio: np.ndarray, sr: int) -> float:
-    """
-    AI-powered voice confidence scoring.
-    Combines Silero VAD (30%), Whisper clarity (50%), Whisper no-speech (20%).
-    """
-    if len(audio) == 0:
+def vad_speech_ratio(audio_16k: np.ndarray) -> float:
+    """Share of the track that Silero VAD calls speech, from 0 to 1."""
+    # The VAD is recurrent: without a reset, the end of one track would
+    # influence the start of the next.
+    vad_model.reset_states()
+    samples = torch.tensor(audio_16k, dtype=torch.float32)
+    with torch.no_grad():
+        probabilities = [
+            vad_model(samples[i:i + VAD_WINDOW], SCORING_SAMPLE_RATE).item()
+            for i in range(0, len(samples) - VAD_WINDOW, VAD_WINDOW)
+        ]
+    if not probabilities:
         return 0.0
+    return sum(p > VAD_SPEECH_PROBABILITY for p in probabilities) / len(probabilities)
 
-    rms = np.sqrt(np.mean(audio ** 2))
-    if rms < 1e-7:
-        logger.info("Voice confidence: 0.000 (silent track)")
-        return 0.0
 
-    vad_ratio = _vad_speech_ratio(audio, sr)
-
-    if vad_ratio < 0.05:
-        confidence = vad_ratio * 0.3
-        logger.info("Voice confidence: %.3f (VAD fast-reject, ratio=%.2f)",
-                    confidence, vad_ratio)
-        return round(confidence, 3)
-
-    w = _whisper_score(audio, sr)
-    clarity_score = np.clip((w['avg_logprob'] + 2.0) / 1.8, 0.0, 1.0)
-    speech_score = 1.0 - w['no_speech_prob']
-
-    confidence = (
-        0.30 * vad_ratio +
-        0.50 * clarity_score +
-        0.20 * speech_score
+def whisper_measures(audio_16k: np.ndarray):
+    """Whisper's (average log-probability, no-speech probability) over all segments."""
+    result = whisper.transcribe(
+        whisper_model, audio_16k, language="en", fp16=(DEVICE.type == "cuda"), verbose=None,
     )
-    confidence = float(np.clip(confidence, 0.0, 1.0))
-
-    logger.info(
-        "Voice confidence: %.3f (vad=%.2f, clarity=%.2f[logp=%.2f], speech=%.2f, words=%d, text='%s')",
-        confidence, vad_ratio, clarity_score, w['avg_logprob'],
-        speech_score, w['word_count'], w['text'][:80]
+    segments = result["segments"]
+    if not segments:
+        return -2.0, 1.0
+    count = len(segments)
+    return (
+        sum(s["avg_logprob"] for s in segments) / count,
+        sum(s["no_speech_prob"] for s in segments) / count,
     )
-    return round(confidence, 3)
+
+
+def score_voice_confidence(audio: np.ndarray, sr: int):
+    """
+    Score one track. Returns (confidence, list of what went wrong).
+
+    The confidence is 0 when neither VAD nor Whisper could judge the track. Two neutral
+    values would make every track a main voice, and main voices are sent to ElevenLabs.
+    """
+    problems = []
+    if rms(audio) < 1e-7:
+        return 0.0, problems
+
+    audio_16k = resample(audio, sr, SCORING_SAMPLE_RATE)
+
+    scored = False
+
+    vad_ratio = NEUTRAL_VAD_RATIO
+    if vad_model is not None:
+        try:
+            vad_ratio = vad_speech_ratio(audio_16k)
+            scored = True
+        except Exception as e:
+            logger.exception("VAD scoring failed")
+            problems.append(f"voice activity scoring failed ({type(e).__name__})")
+
+    avg_logprob, no_speech_prob = NEUTRAL_WHISPER
+    if whisper_model is not None and not rejected_by_vad(vad_ratio):
+        try:
+            avg_logprob, no_speech_prob = whisper_measures(audio_16k)
+            scored = True
+        except Exception as e:
+            logger.exception("Whisper scoring failed")
+            problems.append(f"Whisper scoring failed ({type(e).__name__})")
+
+    if not scored:
+        problems.append("not scored, so not a main voice")
+        return 0.0, problems
+
+    confidence = combine_confidence(vad_ratio, avg_logprob, no_speech_prob)
+    logger.info("Voice confidence %.3f (vad=%.2f, logprob=%.2f, no_speech=%.2f)",
+                confidence, vad_ratio, avg_logprob, no_speech_prob)
+    return confidence, problems
 
 
 # ─────────────────────────────────────────────────────────────
-#  ELEVENLABS API: Voice Isolation + Transcription
+#  SPEAKER MATCHING  (ECAPA-TDNN)
 # ─────────────────────────────────────────────────────────────
-
-def elevenlabs_voice_isolate(audio_np: np.ndarray, sr: int) -> np.ndarray:
-    """
-    Use ElevenLabs Audio Isolation API to enhance voice clarity
-    by removing background noise and artifacts.
-
-    Returns enhanced audio as numpy array, or original on failure.
-    """
-    try:
-        wav_bytes = audio_to_wav_bytes(audio_np, sr)
-
-        resp = requests.post(
-            f"{ELEVENLABS_BASE_URL}/audio-isolation",
-            headers={"xi-api-key": ELEVENLABS_API_KEY},
-            files={"audio": ("track.wav", wav_bytes, "audio/wav")},
-            timeout=60,
-        )
-
-        if resp.status_code != 200:
-            logger.warning("ElevenLabs voice isolation failed (HTTP %d): %s",
-                          resp.status_code, resp.text[:200])
-            return audio_np
-
-        # Response is the isolated audio bytes (WAV/MP3)
-        enhanced_buf = io.BytesIO(resp.content)
-        enhanced_audio, enhanced_sr = sf.read(enhanced_buf, dtype="float32")
-
-        # Convert to mono if needed
-        if enhanced_audio.ndim > 1:
-            enhanced_audio = enhanced_audio.mean(axis=1)
-
-        # Resample back if needed
-        if enhanced_sr != sr:
-            import librosa
-            enhanced_audio = librosa.resample(enhanced_audio, orig_sr=enhanced_sr, target_sr=sr)
-
-        logger.info("ElevenLabs voice isolation applied (%.2f sec)",
-                    len(enhanced_audio) / sr)
-        return enhanced_audio
-
-    except Exception as e:
-        logger.warning("ElevenLabs voice isolation error: %s", e)
-        return audio_np
+def extract_speaker_embedding(audio: np.ndarray, sr: int) -> np.ndarray:
+    """L2-normalised 192-number embedding of the voice in a recording."""
+    audio_16k = resample(audio, sr, SCORING_SAMPLE_RATE)
+    waveform = torch.tensor(audio_16k, dtype=torch.float32).unsqueeze(0)
+    return l2_normalize(ecapa_model.encode_batch(waveform).squeeze().cpu().numpy())
 
 
-def elevenlabs_transcribe(audio_np: np.ndarray, sr: int) -> dict:
-    """
-    Use ElevenLabs Speech-to-Text (Scribe v2) to transcribe audio.
+def find_identities(tracks: list, identities: list, sample_rate: int):
+    """Match tracks to the given voices. Returns (matches, warnings)."""
+    if ecapa_model is None:
+        return {}, ["identity matching skipped: the speaker embedding model is not loaded"]
 
-    Returns dict with 'text' and 'words' (word-level timestamps).
-    Each word: {text: str, start: float, end: float}
-    """
-    empty = {"text": "", "words": []}
-    try:
-        wav_bytes = audio_to_wav_bytes(audio_np, sr)
+    warnings = []
+    names, identity_embs = [], []
+    # Identities are named by position in warnings and logs: a name is personal data.
+    for number, identity in enumerate(identities, start=1):
+        try:
+            name = identity["name"]
+            audio = decode_audio(identity["audio_base64"], sample_rate)
+            identity_embs.append(extract_speaker_embedding(audio, sample_rate))
+            names.append(name)
+        except Exception as e:
+            logger.exception("Identity %d could not be used", number)
+            warnings.append(f"identity {number}: could not be used ({type(e).__name__})")
 
-        resp = requests.post(
-            f"{ELEVENLABS_BASE_URL}/speech-to-text",
-            headers={"xi-api-key": ELEVENLABS_API_KEY},
-            data={
-                "model_id": "scribe_v2",
-                "language_code": "en",
-                "timestamps_granularity": "word",
-            },
-            files={"file": ("track.wav", wav_bytes, "audio/wav")},
-            timeout=60,
-        )
+    track_embs = []
+    for track in tracks:
+        try:
+            track_embs.append(extract_speaker_embedding(track["audio_np"], sample_rate))
+        except Exception as e:
+            logger.exception("No embedding for speaker %d", track["speaker"])
+            track_embs.append(None)
+            warnings.append(f"speaker {track['speaker']}: not compared with the "
+                            f"identities ({type(e).__name__})")
 
-        if resp.status_code != 200:
-            logger.warning("ElevenLabs transcription failed (HTTP %d): %s",
-                          resp.status_code, resp.text[:200])
-            return empty
-
-        result = resp.json()
-        text = result.get("text", "").strip()
-
-        # Extract word-level timestamps
-        raw_words = result.get("words", [])
-        words = []
-        for w in raw_words:
-            if w.get("type") == "word" and w.get("text", "").strip():
-                words.append({
-                    "text": w["text"].strip(),
-                    "start": round(w.get("start", 0.0), 3),
-                    "end": round(w.get("end", 0.0), 3),
-                })
-
-        logger.info("ElevenLabs transcription (%d words, %d timed): '%s'",
-                    len(text.split()) if text else 0, len(words), text[:100])
-        return {"text": text, "words": words}
-
-    except Exception as e:
-        logger.warning("ElevenLabs transcription error: %s", e)
-        return empty
+    return match_identities(track_embs, names, identity_embs), warnings
 
 
 # ─────────────────────────────────────────────────────────────
 #  MAIN HANDLER
 # ─────────────────────────────────────────────────────────────
 def handler(job):
-    """RunPod serverless handler – separates speakers from a mixed audio."""
-    global model
-
-    job_input = job["input"]
-
-    # ── Validate input ───────────────────────────────────────
+    """Run one job. See the top of this file for the input and output."""
+    job_input = job.get("input") or {}
     audio_b64 = job_input.get("audio_base64")
     audio_url = job_input.get("audio_url")
-    identities = job_input.get("identities", [])  # [{name, audio_base64}]
+    identities = job_input.get("identities") or []
+
     if not audio_b64 and not audio_url:
         return {"error": "Provide either 'audio_base64' or 'audio_url' in input."}
-
-    sample_rate = int(job_input.get("sample_rate", 16000))
-
-    # ── Check model is loaded ────────────────────────────────
+    if not isinstance(identities, list):
+        return {"error": "'identities' must be a list of {name, audio_base64}."}
+    try:
+        sample_rate = int(job_input.get("sample_rate") or DEFAULT_SAMPLE_RATE)
+    except (TypeError, ValueError):
+        sample_rate = 0
+    if sample_rate <= 0:
+        return {"error": "'sample_rate' must be a positive whole number."}
     if model is None:
-        return {"error": f"Model not loaded. Checkpoint not found at {MODEL_PATH}."}
+        return {"error": f"Model not loaded: {model_error}."}
 
-    # ── Load audio ───────────────────────────────────────────
     try:
         if audio_b64:
-            audio_np = decode_audio(audio_b64, sample_rate)
+            audio = decode_audio(audio_b64, sample_rate)
         else:
-            audio_np = download_audio(audio_url, sample_rate)
+            audio = download_audio(audio_url, sample_rate)
     except Exception as e:
-        return {"error": f"Failed to load audio: {str(e)}"}
+        return {"error": f"Failed to load audio: {e}"}
+    logger.info("Audio loaded: %.2f s at %d Hz", len(audio) / sample_rate, sample_rate)
 
-    logger.info("Audio loaded: %.2f sec @ %d Hz", len(audio_np) / sample_rate, sample_rate)
-
-    # ── Run inference (direct forward pass) ───────────────────
     try:
-        estimate_sources = run_inference(model, audio_np)  # [C, T]
+        estimates = run_inference(model, audio)  # [C, T]
     except Exception as e:
-        return {"error": f"Inference failed: {str(e)}"}
+        logger.exception("Inference failed")
+        return {"error": f"Inference failed: {e}"}
 
-    # ── Normalize & score each track ─────────────────────────
-    num_speakers = estimate_sources.shape[0]
+    # ── Normalise, score and order the tracks ────────────────
+    warnings = []
+    if vad_model is None:
+        warnings.append("Silero VAD is not loaded: confidence is computed without it")
+    if whisper_model is None:
+        warnings.append("Whisper is not loaded: confidence is computed without it")
+
     tracks = []
-    for c in range(num_speakers):
-        track_audio = normalize_audio(estimate_sources[c])
-        confidence = score_voice_confidence(track_audio, sample_rate)
-        tracks.append({
-            "speaker": c + 1,
-            "confidence": confidence,
-            "is_main": confidence >= MAIN_VOICE_THRESHOLD,
-            "audio_np": track_audio,  # Keep numpy for ElevenLabs processing
-        })
-
-    # Sort by confidence descending
-    tracks.sort(key=lambda t: t["confidence"], reverse=True)
-
-    # ── ElevenLabs: enhance + transcribe main voices ─────────
+    for estimate in estimates:
+        track_audio = normalize_audio(estimate)
+        confidence, problems = score_voice_confidence(track_audio, sample_rate)
+        tracks.append({"confidence": confidence, "audio_np": track_audio, "problems": problems})
+    tracks = rank_tracks(tracks)
     for track in tracks:
-        if track["is_main"]:
-            # Voice isolation to enhance clarity
-            enhanced = elevenlabs_voice_isolate(track["audio_np"], sample_rate)
-            track["audio_np"] = enhanced
+        warnings += [f"speaker {track['speaker']}: {p}" for p in track["problems"]]
 
-            # Transcribe the enhanced audio
-            track["transcription"] = elevenlabs_transcribe(enhanced, sample_rate)
-        else:
-            track["transcription"] = {"text": "", "words": []}
+    # ── Optional steps ───────────────────────────────────────
+    warnings += elevenlabs.enhance_main_voices(tracks, sample_rate, ELEVENLABS_API_KEY)
 
-    # ── Identity matching (optional) ──────────────────────────
-    # Match each track against all provided voice identities.
-    # For each track, find the best-matching identity above threshold.
-    IDENTITY_MATCH_THRESHOLD = 0.25
-    identity_matches = {}  # {track_index: {name, similarity}}
-
+    identity_matches = {}
     if identities:
-        try:
-            # Extract embeddings for all tracks
-            track_embs = [extract_speaker_embedding(t["audio_np"], sample_rate) for t in tracks]
+        identity_matches, problems = find_identities(tracks, identities, sample_rate)
+        warnings += problems
 
-            # Extract embeddings for all identities
-            identity_embs = []
-            for ident in identities:
-                try:
-                    ident_audio = decode_audio(ident["audio_base64"], sample_rate)
-                    emb = extract_speaker_embedding(ident_audio, sample_rate)
-                    identity_embs.append((ident["name"], emb))
-                    logger.info("Identity '%s' embedding extracted", ident["name"])
-                except Exception as e:
-                    logger.warning("Failed to process identity '%s': %s", ident.get("name", "?"), e)
-                    identity_embs.append((ident.get("name", "?"), None))
+    # ── Build the response ───────────────────────────────────
+    for warning in warnings:
+        logger.warning("%s", warning)
+    main_voices = sum(track["is_main"] for track in tracks)
+    logger.info("Separated %d tracks, %d main voices, ElevenLabs %s",
+                len(tracks), main_voices, "on" if ELEVENLABS_API_KEY else "off")
 
-            # For each track, find best-matching identity
-            for t_idx, t_emb in enumerate(track_embs):
-                if t_emb is None:
-                    continue
-                best_name = None
-                best_sim = 0.0
-                for i_name, i_emb in identity_embs:
-                    if i_emb is None:
-                        continue
-                    sim = float(np.dot(t_emb, i_emb))
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_name = i_name
-                if best_name and best_sim >= IDENTITY_MATCH_THRESHOLD:
-                    identity_matches[str(t_idx)] = {
-                        "name": best_name,
-                        "similarity": round(best_sim, 4),
-                    }
-                    logger.info("Track %d matched identity '%s' (%.4f)",
-                                t_idx, best_name, best_sim)
-
-        except Exception as e:
-            logger.warning("Identity matching failed: %s", e)
-
-    # ── Encode audio and build response ──────────────────────
-    result_tracks = []
-    for track in tracks:
-        result_tracks.append({
-            "speaker": track["speaker"],
-            "confidence": track["confidence"],
-            "is_main": track["is_main"],
-            "audio_base64": encode_audio(track["audio_np"], sample_rate),
-            "transcription": track["transcription"],
-        })
-
-    main_count = sum(1 for t in result_tracks if t["is_main"])
-    logger.info("Separated %d speakers (%d main voices, ElevenLabs enhanced)",
-                num_speakers, main_count)
     result = {
-        "separated_tracks": result_tracks,
-        "num_speakers": num_speakers,
-        "main_voices": main_count,
+        "separated_tracks": [
+            {
+                "speaker": track["speaker"],
+                "confidence": track["confidence"],
+                "is_main": track["is_main"],
+                "enhanced": track["enhanced"],
+                "audio_base64": encode_audio(track["audio_np"], sample_rate),
+                "transcription": track["transcription"],
+            }
+            for track in tracks
+        ],
+        "num_speakers": len(tracks),
+        "main_voices": main_voices,
+        "elevenlabs_enabled": bool(ELEVENLABS_API_KEY),
+        "warnings": warnings,
     }
     if identity_matches:
         result["identity_matches"] = identity_matches
     return result
 
 
-# ── Start RunPod serverless worker ───────────────────────────
-runpod.serverless.start({"handler": handler})
+if __name__ == "__main__":
+    load_all()
+    runpod.serverless.start({"handler": handler})

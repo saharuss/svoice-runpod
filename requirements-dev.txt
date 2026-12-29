@@ -1,0 +1,10 @@
+# What the tests and the linter need: pip install -r requirements-dev.txt
+# The tests of the worker (tests/test_handler.py) and those that read a real checkpoint
+# file also need torch (CI installs 2.8.0). They are skipped without it.
+# The worker's own dependencies are in the Dockerfile; requirements.txt is Meta's.
+numpy==1.24.4 ; python_version < "3.12"
+numpy>=1.26 ; python_version >= "3.12"
+soundfile==0.12.1
+requests==2.31.0
+pytest==9.2.0
+ruff==0.17.8

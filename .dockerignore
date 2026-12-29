@@ -1,13 +1,25 @@
+# The Dockerfile copies only svoice/, svoice_service/ and handler.py.
+# The rest is listed to keep the build context small and secrets out of it.
 .git
+.github
 .gitignore
-__pycache__
-*.pyc
-outputs/
-img/
+.env*
+**/__pycache__
+**/*.pyc
+
+svoice-web/
+tests/
+training/
+docs/
+scripts/
+conf/
 dataset/
 egs/
+img/
+
+model/
+models/
+outputs/
+*.th
 *.md
 LICENSE
-CODE_OF_CONDUCT.md
-CONTRIBUTING.md
-model/Librimix7_checkpoint/
