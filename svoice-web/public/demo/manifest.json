@@ -1,0 +1,244 @@
+{
+  "model": {
+    "name": "SWave",
+    "speakers": 7,
+    "sample_rate": 16000,
+    "parameters_millions": 7.64,
+    "note": "The checkpoint is the one published with github.com/muhammad-ahmed-ghani/svoice_demo, trained on LibriMix mixtures of 7 speakers; it is not included. The recording with 2 speakers is from the debug set of facebookresearch/svoice (LibriSpeech voices), those with 4 and 5 are mixed from LibriSpeech test-clean (CC BY 4.0) by scripts/make_sample_mixtures.py, the one with 7 is from svoice_demo. Main Voices follows an energy rule here: a track at most 10 dB quieter than the loudest track of its recording. It is not the worker's score from Silero VAD and Whisper. Active means 20 ms frames at most 30 dB below the level of the loudest track, which includes noise and leaked voices. The model always returns seven tracks, so a recording with fewer speakers also gives leftover tracks. All tracks are brought to the same loudness, so a leftover track sounds louder here than the model made it. In the recording with 4 speakers the rule marks 6 tracks. In the recording with 5 speakers the rule marks 6 tracks."
+  },
+  "generated": "2026-12-29",
+  "samples": [
+    {
+      "id": "2people",
+      "title": "2 Speakers",
+      "mixture": "demo/2people/mixture.m4a",
+      "seconds": 4.98,
+      "speakers_in_mixture": 2,
+      "tracks": [
+        {
+          "index": 1,
+          "file": "demo/2people/track-1.m4a",
+          "rms_db": 28.3,
+          "active_ratio": 0.988,
+          "is_main": true
+        },
+        {
+          "index": 2,
+          "file": "demo/2people/track-2.m4a",
+          "rms_db": 13.3,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 3,
+          "file": "demo/2people/track-3.m4a",
+          "rms_db": 10.5,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 4,
+          "file": "demo/2people/track-4.m4a",
+          "rms_db": 12.1,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 5,
+          "file": "demo/2people/track-5.m4a",
+          "rms_db": 25.1,
+          "active_ratio": 0.992,
+          "is_main": true
+        },
+        {
+          "index": 6,
+          "file": "demo/2people/track-6.m4a",
+          "rms_db": 12.5,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 7,
+          "file": "demo/2people/track-7.m4a",
+          "rms_db": 12.7,
+          "active_ratio": 1.0,
+          "is_main": false
+        }
+      ]
+    },
+    {
+      "id": "4people",
+      "title": "4 Speakers",
+      "mixture": "demo/4people/mixture.m4a",
+      "seconds": 7.0,
+      "speakers_in_mixture": 4,
+      "tracks": [
+        {
+          "index": 1,
+          "file": "demo/4people/track-1.m4a",
+          "rms_db": 30.9,
+          "active_ratio": 0.957,
+          "is_main": true
+        },
+        {
+          "index": 2,
+          "file": "demo/4people/track-2.m4a",
+          "rms_db": 23.6,
+          "active_ratio": 0.991,
+          "is_main": true
+        },
+        {
+          "index": 3,
+          "file": "demo/4people/track-3.m4a",
+          "rms_db": 30.1,
+          "active_ratio": 0.977,
+          "is_main": true
+        },
+        {
+          "index": 4,
+          "file": "demo/4people/track-4.m4a",
+          "rms_db": 29.0,
+          "active_ratio": 0.983,
+          "is_main": true
+        },
+        {
+          "index": 5,
+          "file": "demo/4people/track-5.m4a",
+          "rms_db": 30.7,
+          "active_ratio": 0.991,
+          "is_main": true
+        },
+        {
+          "index": 6,
+          "file": "demo/4people/track-6.m4a",
+          "rms_db": 12.1,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 7,
+          "file": "demo/4people/track-7.m4a",
+          "rms_db": 26.3,
+          "active_ratio": 0.971,
+          "is_main": true
+        }
+      ]
+    },
+    {
+      "id": "5people",
+      "title": "5 Speakers",
+      "mixture": "demo/5people/mixture.m4a",
+      "seconds": 7.0,
+      "speakers_in_mixture": 5,
+      "tracks": [
+        {
+          "index": 1,
+          "file": "demo/5people/track-1.m4a",
+          "rms_db": 29.6,
+          "active_ratio": 0.951,
+          "is_main": true
+        },
+        {
+          "index": 2,
+          "file": "demo/5people/track-2.m4a",
+          "rms_db": 30.2,
+          "active_ratio": 0.96,
+          "is_main": true
+        },
+        {
+          "index": 3,
+          "file": "demo/5people/track-3.m4a",
+          "rms_db": 26.0,
+          "active_ratio": 1.0,
+          "is_main": true
+        },
+        {
+          "index": 4,
+          "file": "demo/5people/track-4.m4a",
+          "rms_db": 25.5,
+          "active_ratio": 0.954,
+          "is_main": true
+        },
+        {
+          "index": 5,
+          "file": "demo/5people/track-5.m4a",
+          "rms_db": 17.8,
+          "active_ratio": 1.0,
+          "is_main": false
+        },
+        {
+          "index": 6,
+          "file": "demo/5people/track-6.m4a",
+          "rms_db": 27.3,
+          "active_ratio": 1.0,
+          "is_main": true
+        },
+        {
+          "index": 7,
+          "file": "demo/5people/track-7.m4a",
+          "rms_db": 26.3,
+          "active_ratio": 1.0,
+          "is_main": true
+        }
+      ]
+    },
+    {
+      "id": "7people",
+      "title": "7 Speakers",
+      "mixture": "demo/7people/mixture.m4a",
+      "seconds": 5.62,
+      "speakers_in_mixture": 7,
+      "tracks": [
+        {
+          "index": 1,
+          "file": "demo/7people/track-1.m4a",
+          "rms_db": 26.4,
+          "active_ratio": 0.896,
+          "is_main": true
+        },
+        {
+          "index": 2,
+          "file": "demo/7people/track-2.m4a",
+          "rms_db": 27.5,
+          "active_ratio": 1.0,
+          "is_main": true
+        },
+        {
+          "index": 3,
+          "file": "demo/7people/track-3.m4a",
+          "rms_db": 26.5,
+          "active_ratio": 0.964,
+          "is_main": true
+        },
+        {
+          "index": 4,
+          "file": "demo/7people/track-4.m4a",
+          "rms_db": 26.2,
+          "active_ratio": 1.0,
+          "is_main": true
+        },
+        {
+          "index": 5,
+          "file": "demo/7people/track-5.m4a",
+          "rms_db": 27.6,
+          "active_ratio": 0.925,
+          "is_main": true
+        },
+        {
+          "index": 6,
+          "file": "demo/7people/track-6.m4a",
+          "rms_db": 22.1,
+          "active_ratio": 0.932,
+          "is_main": true
+        },
+        {
+          "index": 7,
+          "file": "demo/7people/track-7.m4a",
+          "rms_db": 28.5,
+          "active_ratio": 0.943,
+          "is_main": true
+        }
+      ]
+    }
+  ]
+}
